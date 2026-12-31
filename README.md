@@ -62,6 +62,21 @@ powershell -ExecutionPolicy Bypass -File .\build.ps1
 
 输出文件位于 `build\SpacePeek.exe`（静态链接，零运行库依赖）。
 
+## 问题反馈与联系
+
+使用过程中如遇到 Bug、有功能建议或使用疑问，欢迎通过以下方式联系：
+
+- **GitHub Issues**：在 [Issues 页面](https://github.com/FDHGDH-STAR/SpacePeek/issues) 提交反馈
+- **反馈邮箱**：`1077470741@qq.com` / `thyshy795@gmail.com`
+
+## 赞赏支持
+
+如果这个小工具帮到了你，欢迎请作者喝杯咖啡，感谢支持！
+
+<p align="left">
+  <img src="docs/wechat-donate.jpg" alt="微信赞赏码" width="240" />
+</p>
+
 ## 开源协议
 
 本项目基于 [MIT License](LICENSE) 开源。
