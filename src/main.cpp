@@ -134,7 +134,7 @@ private:
         pendingFileName_ = (slash == std::wstring::npos) ? path : path.substr(slash + 1);
 
         activeRequestId_ = loader_.RequestLoad(path);
-        SetTimer(dispatchHwnd_, kLoadingDelayTimerId, 80, nullptr);
+        SetTimer(dispatchHwnd_, kLoadingDelayTimerId, 180, nullptr);
     }
 
     void OnSpaceDown() {

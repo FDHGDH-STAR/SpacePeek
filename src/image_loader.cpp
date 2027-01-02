@@ -23,18 +23,70 @@ void SafeRelease(T*& p) {
     }
 }
 
-WICBitmapTransformOptions ExifOrientationToWicTransform(USHORT orientation) {
-    // WIC IWICBitmapFlipRotator applies rotation (CW) FIRST, then flip.
-    switch (orientation) {
-        case 2: return WICBitmapTransformFlipHorizontal;
-        case 3: return WICBitmapTransformRotate180;
-        case 4: return WICBitmapTransformFlipVertical;
-        case 5: return static_cast<WICBitmapTransformOptions>(WICBitmapTransformRotate90 | WICBitmapTransformFlipHorizontal);
-        case 6: return WICBitmapTransformRotate90;
-        case 7: return static_cast<WICBitmapTransformOptions>(WICBitmapTransformRotate270 | WICBitmapTransformFlipHorizontal);
-        case 8: return WICBitmapTransformRotate270;
-        default: return WICBitmapTransformRotate0;
+void ApplyExifOrientationPBGRA(
+    std::vector<uint8_t>& pixels,
+    UINT& width,
+    UINT& height,
+    USHORT orientation) {
+    if (orientation <= 1 || orientation > 8 || width == 0 || height == 0) return;
+
+    const UINT w = width;
+    const UINT h = height;
+    const auto* src = reinterpret_cast<const uint32_t*>(pixels.data());
+
+    const bool swapsDims = (orientation >= 5);
+    const UINT dw = swapsDims ? h : w;
+    const UINT dh = swapsDims ? w : h;
+
+    std::vector<uint8_t> outBytes(static_cast<size_t>(dw) * dh * 4);
+    auto* dst = reinterpret_cast<uint32_t*>(outBytes.data());
+
+    constexpr UINT kTile = 32;
+    for (UINT ty = 0; ty < h; ty += kTile) {
+        const UINT ye = std::min(ty + kTile, h);
+        for (UINT tx = 0; tx < w; tx += kTile) {
+            const UINT xe = std::min(tx + kTile, w);
+            for (UINT y = ty; y < ye; ++y) {
+                const uint32_t* sRow = src + static_cast<size_t>(y) * w;
+                switch (orientation) {
+                    case 2: // Flip horizontal
+                        for (UINT x = tx; x < xe; ++x)
+                            dst[static_cast<size_t>(y) * dw + (w - 1 - x)] = sRow[x];
+                        break;
+                    case 3: // Rotate 180
+                        for (UINT x = tx; x < xe; ++x)
+                            dst[static_cast<size_t>(h - 1 - y) * dw + (w - 1 - x)] = sRow[x];
+                        break;
+                    case 4: // Flip vertical
+                        for (UINT x = tx; x < xe; ++x)
+                            dst[static_cast<size_t>(h - 1 - y) * dw + x] = sRow[x];
+                        break;
+                    case 5: // Transpose
+                        for (UINT x = tx; x < xe; ++x)
+                            dst[static_cast<size_t>(x) * dw + y] = sRow[x];
+                        break;
+                    case 6: // Rotate 90 CW
+                        for (UINT x = tx; x < xe; ++x)
+                            dst[static_cast<size_t>(x) * dw + (h - 1 - y)] = sRow[x];
+                        break;
+                    case 7: // Transverse
+                        for (UINT x = tx; x < xe; ++x)
+                            dst[static_cast<size_t>(w - 1 - x) * dw + (h - 1 - y)] = sRow[x];
+                        break;
+                    case 8: // Rotate 270 CW (90 CCW)
+                        for (UINT x = tx; x < xe; ++x)
+                            dst[static_cast<size_t>(w - 1 - x) * dw + y] = sRow[x];
+                        break;
+                    default:
+                        break;
+                }
+            }
+        }
     }
+
+    pixels.swap(outBytes);
+    width = dw;
+    height = dh;
 }
 
 USHORT ReadExifOrientation(IWICBitmapFrameDecode* frame) {
@@ -421,26 +473,17 @@ std::shared_ptr<DecodedImage> ImageLoader::DecodeFile(const std::wstring& path, 
             IWICBitmapSource* source = frame;
             source->AddRef();
 
-            // Apply EXIF Orientation
+            // Read EXIF orientation BEFORE scaling/converting, then rotate in RAM AFTER sequential decode.
+            // Avoids Microsoft WIC's severe JPEG FlipRotator bug (which re-decodes strips and takes minutes!).
             USHORT orientation = ReadExifOrientation(frame);
-            WICBitmapTransformOptions transform = ExifOrientationToWicTransform(orientation);
-            if (transform != WICBitmapTransformRotate0) {
-                IWICBitmapFlipRotator* rotator = nullptr;
-                if (SUCCEEDED(factory->CreateBitmapFlipRotator(&rotator)) && rotator) {
-                    if (SUCCEEDED(rotator->Initialize(source, transform))) {
-                        source->Release();
-                        source = rotator;
-                    } else {
-                        rotator->Release();
-                    }
-                }
-            }
+            const bool swapsDims = (orientation >= 5 && orientation <= 8);
 
-            UINT w = 0, h = 0;
-            source->GetSize(&w, &h);
-            result->originalWidth = w;
-            result->originalHeight = h;
+            UINT origW = 0, origH = 0;
+            source->GetSize(&origW, &origH);
+            result->originalWidth = swapsDims ? origH : origW;
+            result->originalHeight = swapsDims ? origW : origH;
 
+            UINT w = origW, h = origH;
             // Downscale ultra-large images safely for Direct2D GPU upload
             if (w > kMaxStaticDimension || h > kMaxStaticDimension) {
                 double scale = std::min(
@@ -461,9 +504,6 @@ std::shared_ptr<DecodedImage> ImageLoader::DecodeFile(const std::wstring& path, 
                 }
             }
 
-            result->decodedWidth = w;
-            result->decodedHeight = h;
-
             if (w > 0 && h > 0) {
                 IWICFormatConverter* conv = nullptr;
                 if (SUCCEEDED(factory->CreateFormatConverter(&conv)) && conv) {
@@ -477,7 +517,12 @@ std::shared_ptr<DecodedImage> ImageLoader::DecodeFile(const std::wstring& path, 
                         outFrame.pixels.resize(static_cast<size_t>(w) * h * 4);
                         if (SUCCEEDED(conv->CopyPixels(
                                 nullptr, w * 4, static_cast<UINT>(outFrame.pixels.size()), outFrame.pixels.data()))) {
-                            result->frames.push_back(std::move(outFrame));
+                            if (reqId == activeReqId_.load()) {
+                                ApplyExifOrientationPBGRA(outFrame.pixels, outFrame.width, outFrame.height, orientation);
+                                result->decodedWidth = outFrame.width;
+                                result->decodedHeight = outFrame.height;
+                                result->frames.push_back(std::move(outFrame));
+                            }
                         }
                     }
                     conv->Release();
